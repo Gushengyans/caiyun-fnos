@@ -1,0 +1,15 @@
+#!/bin/bash
+# fnOS upgrade_init：升级前先把旧版本容器停掉，避免新旧镜像同时操作同一份数据库。
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./_common
+. "${SELF_DIR}/_common"
+
+log "=== upgrade_init ==="
+DOCKER="$(docker_bin)" || exit 0
+if [ -f "$COMPOSE_FILE" ] && [ -f "$ENV_FILE" ]; then
+    compose down --remove-orphans >>"$APP_LOG" 2>&1 || true
+fi
+for name in caiyun-frontend caiyun-api caiyun-worker caiyun-admin-init caiyun-migrate caiyun-redis caiyun-mysql; do
+    "$DOCKER" rm -f "$name" >/dev/null 2>&1 || true
+done
+exit 0

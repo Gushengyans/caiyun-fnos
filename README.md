@@ -1,0 +1,141 @@
+# 云盘助手（caiyun）· 飞牛 fnOS / Docker 部署 + 通知面板
+
+把中国移动云盘的「每日签到 / 做任务 / 领云朵」搬到 NAS 上跑，附一套可视化通知设置面板。
+
+- 上游服务端：[3238614968/caiyun](https://github.com/3238614968/caiyun) v1.1.2（Go，MIT）
+- 本项目做的是**部署与运维层**：Docker 封装、飞牛 FPK 打包、跨域白名单自动维护、
+  跑批推送、连败任务自动下架、实时进度、通知设置面板
+
+> 本仓库**不含**上游二进制与前端产物，也不含任何账号数据。首次部署用
+> `scripts/fetch-release.sh` 从上游 Release 拉取并校验 SHA256。
+
+## 它解决什么问题
+
+上游项目本身能跑，但在 NAS 上长期无人值守时有一堆实际问题，这里逐个补掉了：
+
+| 问题 | 本项目的做法 |
+| --- | --- |
+| 一次跑批 15–25 分钟，期间网页什么都不变，不知道是不是卡死 | `manage.sh watch` 实时进度（在跑哪个账号、最近动作、已用时）；跑完自动推送汇总 |
+| 上游只要批内有一个任务失败，整个 operation 就标 `failed`，天天报错 | 推送改为解析 `task_logs` 的真实 成功/待办/失败 分布，并区分「待办」与「失败」 |
+| 咪咕饭点/晚安这类时间窗任务每 20 分钟一轮，混进汇总就是刷屏 | 按任务类型过滤，默认不推送只含窗口任务的批次 |
+| 上游活动下线后任务天天失败，白跑还刷日志 | 连续 N 天全失败且从未成功的任务自动下架，并推送说明 |
+| 换了 IP / 用主机名访问，登录就报「跨域来源未被允许」 | 每次启动重算跨域白名单（所有网卡 IP + 主机名 + 80 端口形态 + 自定义域名，带安全网） |
+| 日志无上限，跑一年能吃掉系统盘 | compose 统一 `json-file max-size=10m max-file=3` |
+| 备份只有库没有密钥，恢复后账号全废 | 备份打成 tar（db + `.env`），恢复前自动快照 |
+| 面板改不了通知设置 | `/notify/` 设置页（本仓库 `notify-admin/`），复用面板 admin 账号登录 |
+
+## 快速开始
+
+```bash
+git clone <this-repo> caiyun && cd caiyun
+
+# 1. 拉取上游 v1.1.2 发行产物（自动校验 SHA256）
+./scripts/fetch-release.sh
+
+# 2. 生成配置（会随机生成全部密钥）
+cp .env.example .env    # 然后按注释把 CHANGE_ME 换成随机值（可用 openssl rand -hex 32）
+
+# 3. 起服务
+sudo ./manage.sh up
+sudo ./manage.sh status
+```
+
+打开 `http://<NAS-IP>:8790`，用 `.env` 里的 `BOOTSTRAP_ADMIN_USERNAME` / `PASSWORD` 登录，
+先去「账号」添加云盘账号，再点一次「立即执行」确认能跑通。
+
+通知设置在 `http://<NAS-IP>:8790/notify/`，用同一个管理员账号登录。
+
+## 通知设置面板
+
+| 分区 | 可配置 |
+| --- | --- |
+| 总开关 | 一键关掉所有推送（签到照常跑） |
+| 推送渠道 | WxPusher / 自定义 Webhook / 不推送；AppToken 脱敏显示，留空即不修改 |
+| 事件开关 | 跑批完成汇总 / 连败任务自动下架 / 异常告警 |
+| 跑批参数 | 静默期秒数、回溯窗口、不推送的任务类型 |
+| 自动下架 | 开关 + 连续失败天数（关闭后只做预演） |
+| 最近记录 | 最近的推送/跳过日志，能看出「为什么没推」 |
+
+保存即写 `notify.json`，下一轮定时任务自动生效，无需重启。
+
+### 为什么是一个独立 sidecar
+
+上游的 Go 二进制和前端 SPA 都是预编译产物，加页面就得 fork 上游。
+所以设置页做成一个小容器（`notify-admin/`，python:3.12-alpine，只依赖标准库），
+由 nginx 以 `/notify/` 反向代理进同一站点，用户看到的仍是同一个地址。
+
+nginx 的 trust 脚本只写 `/tmp` 下的文件、不改 `conf.d/default.conf`，
+因此可以用 compose 挂载自定义 nginx.conf，**不用重建前端镜像**。
+
+## 目录
+
+```
+bin/                运维脚本
+  caiyun-env.sh       共享环境（路径解析 / docker / sql / push）
+  caiyun-report.sh    跑批结束汇总推送（cron 每 5 分钟）
+  caiyun-autotune.sh  连败任务自动下架（cron 每天 09:30）
+  caiyun-watch.sh     实时进度
+  caiyun-run.sh       走 API 立刻触发一轮
+  caiyun-origins.sh   重算跨域白名单
+  notify-config.py    notify.json 读写与默认值（唯一真相）
+  notify_push.py      统一推送出口（WxPusher / Webhook）
+notify-admin/       通知设置面板（sidecar）
+nginx/              nginx.conf + 受信代理脚本
+backend/            后端镜像 Dockerfile + 25 个迁移脚本
+frontend/           前端镜像 Dockerfile（产物由 fetch-release.sh 下载）
+fpk/                飞牛 FPK 打包层（manifest / cmd / config / wizard / ui）
+scripts/            辅助脚本
+manage.sh           运维入口
+```
+
+## 数据在哪
+
+| 内容 | 位置 |
+| --- | --- |
+| 数据库 | docker 命名卷 `caiyun_mysql-data`（**不要 `compose down -v`**） |
+| Redis | docker 命名卷 `caiyun_redis-data` |
+| 全部密钥 | 仓库目录下的 `.env`（600，已 gitignore） |
+| 通知配置 | 仓库目录下的 `notify.json`（600，已 gitignore，面板写入） |
+| 推送/跳过日志 | `scripts.log` |
+| 备份 | `backups/`（`manage.sh backup` 生成，含 `.env` 副本） |
+
+迁移到新机器：`manage.sh backup` 拿到 tar → 在新机器恢复 `.env` → `manage.sh restore <tar>`。
+
+## 常用命令
+
+```bash
+sudo ./manage.sh status            # 容器状态 + 访问地址
+sudo ./manage.sh watch             # 跑批实时进度
+sudo ./manage.sh logs [服务]       # 跟踪日志，默认 worker
+sudo ./manage.sh run-now           # 立刻跑一轮
+sudo ./manage.sh report --test     # 发一条推送测试
+sudo ./manage.sh report            # 立刻汇总推送（不等静默期）
+sudo ./manage.sh autotune          # 预演自动下架；加 --apply 才真下架
+sudo ./manage.sh backup            # 备份库 + .env 到 backups/
+sudo ./manage.sh restore --list    # 查看备份；restore <文件> 恢复
+sudo ./manage.sh refresh-origins   # 重算跨域白名单并生效
+sudo ./manage.sh install-cron      # 安装定时任务（推送 / 自动下架）
+```
+
+## 飞牛 FPK 打包
+
+`fpk/` 是飞牛应用中心的打包层（manifest、生命周期脚本、安装向导、桌面入口），
+把整个 compose 栈做成可安装的应用。要点：
+
+- `manifest` 的 `checksum` 是 `app.tgz` 的 **md5**
+- 安装时现场生成全部密钥，**包内不含任何账号数据**
+- `cmd/main` 用幂等方式做：生成 `.env` → 导入内置镜像 → `compose up -d` → 等就绪 → 装 cron
+- 镜像 tag 必须与 tar 内 `RepoTags` 完全一致（否则会出现「镜像导入成功却报失败」）
+- 跨域白名单在每次启动时重算，**不能一刀切排除 `br-*`**（飞牛开虚拟机后主网卡可能就叫 `br-eth0`）
+
+## 注意
+
+- `DATA_ENCRYPTION_KEYS` 一旦丢失，库里已存账号的凭证就再也解不开。
+  备份要连 `.env` 一起打包（`manage.sh backup` 已经这么做）。
+- 别用 `docker compose down -v`，会连数据卷一起删。
+- 跨域白名单是精确匹配；用域名/反代访问时，把地址写进 `allowed-origins.extra`。
+
+## 许可
+
+本仓库的部署与运维代码以 MIT 发布。上游服务端版权归 [3238614968/caiyun](https://github.com/3238614968/caiyun) 所有（MIT）。
+本仓库不包含上游二进制，首次部署时从上游 Release 下载。

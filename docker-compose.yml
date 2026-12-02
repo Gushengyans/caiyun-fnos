@@ -1,0 +1,290 @@
+x-backend-image: &backend-image
+  image: ${CAIYUN_BACKEND_IMAGE:-caiyun-backend:local}
+  build:
+    context: ./backend
+    dockerfile: Dockerfile
+
+x-backend-environment: &backend-environment
+  APP_ENV: ${APP_ENV:-production}
+  COOKIE_SECURE: ${COOKIE_SECURE:-true}
+  DB_AUTO_MIGRATE: "false"
+  TASK_CONFIG_SYNC_ON_STARTUP: "false"
+  DB_HOST: mysql
+  DB_PORT: 3306
+  DB_USER: ${MYSQL_USER:-caiyun_app}
+  DB_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+  DB_NAME: caiyun
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+  DATA_ENCRYPTION_KEYS: ${DATA_ENCRYPTION_KEYS:?DATA_ENCRYPTION_KEYS is required}
+  DATA_ENCRYPTION_CURRENT_VERSION: ${DATA_ENCRYPTION_CURRENT_VERSION:?DATA_ENCRYPTION_CURRENT_VERSION is required}
+  FIELD_CRYPTO_ALLOW_LEGACY_NO_AAD: ${FIELD_CRYPTO_ALLOW_LEGACY_NO_AAD:-false}
+  TRUSTED_PROXIES: ${TRUSTED_PROXIES:-${CAIYUN_FRONTEND_IP:-172.32.139.10}}
+  REVERSE_PROXY_REQUIRED: "true"
+  RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-redis}
+  RATE_LIMIT_REDIS_WINDOW: ${RATE_LIMIT_REDIS_WINDOW:-1s}
+  LOG_FILE_PATH: ""
+  LOG_JSON_FORMAT: "true"
+  WS_EVENT_CHANNEL: ${WS_EVENT_CHANNEL:-caiyun:ws:events}
+  WS_MESSAGE_TTL: ${WS_MESSAGE_TTL:-24h}
+  WS_ACK_TIMEOUT: ${WS_ACK_TIMEOUT:-5s}
+  WS_MAX_RETRIES: ${WS_MAX_RETRIES:-3}
+  TZ: Asia/Shanghai
+  CLOCK_SKEW_MAX: ${CLOCK_SKEW_MAX:-30s}
+  CAIYUN_EXCHANGE_SLIDE_MIN_CONFIDENCE: ${CAIYUN_EXCHANGE_SLIDE_MIN_CONFIDENCE:-0.75}
+  CAIYUN_EXCHANGE_SLIDE_SOLVER: ${CAIYUN_EXCHANGE_SLIDE_SOLVER:-builtin}
+  CAIYUN_AUTH_REFRESH_LEAD_HOURS: ${CAIYUN_AUTH_REFRESH_LEAD_HOURS:-72}
+  CAIYUN_MIGU_ACTIVITY_ID: ${CAIYUN_MIGU_ACTIVITY_ID:-MAC_KF_CBH_JBZX}
+  CAIYUN_MIGU_SONG_MINUTES: ${CAIYUN_MIGU_SONG_MINUTES:-30}
+  OTEL_ENABLED: ${OTEL_ENABLED:-false}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_EXPORTER_OTLP_INSECURE: ${OTEL_EXPORTER_OTLP_INSECURE:-false}
+  OTEL_SAMPLE_RATIO: ${OTEL_SAMPLE_RATIO:-0.10}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  mysql:
+    logging: *default-logging
+    image: mysql:8.0
+    container_name: caiyun-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?MYSQL_ROOT_PASSWORD is required}
+      MYSQL_DATABASE: caiyun
+      MYSQL_USER: ${MYSQL_USER:-caiyun_app}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD is required}
+      TZ: Asia/Shanghai
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./backend/migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    networks: [caiyun-network]
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$${MYSQL_ROOT_PASSWORD}\" mysqladmin ping -h 127.0.0.1 -u root"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.0"
+
+  redis:
+    logging: *default-logging
+    image: redis:7.0
+    container_name: caiyun-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD is required}"]
+    volumes:
+      - redis-data:/data
+    networks: [caiyun-network]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "0.5"
+
+  backend-migrate:
+    logging: *default-logging
+    <<: *backend-image
+    container_name: caiyun-migrate
+    restart: "no"
+    command: ["migrate"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      <<: *backend-environment
+    networks: [caiyun-network]
+
+  backend-api:
+    logging: *default-logging
+    <<: *backend-image
+    container_name: caiyun-api
+    restart: unless-stopped
+    stop_grace_period: 60s
+    command: ["api"]
+    expose:
+      - "8080"
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *backend-environment
+      TASK_QUEUE_BACKEND: ${TASK_QUEUE_BACKEND:-streams}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      JWT_ISSUER: ${JWT_ISSUER:-caiyun-api}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-caiyun-web}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_REFRESH_TTL: ${JWT_REFRESH_TTL:-720h}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-移动云盘}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-false}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost,http://127.0.0.1}
+      API_MONITOR_TOKEN: ${API_MONITOR_TOKEN:?API_MONITOR_TOKEN is required}
+      TASK_CONCURRENCY: ${TASK_CONCURRENCY:-10}
+      INSTANCE_ID: compose-api
+    networks: [caiyun-network]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/readyz >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+          cpus: "1.0"
+
+  backend-worker:
+    logging: *default-logging
+    <<: *backend-image
+    container_name: caiyun-worker
+    restart: unless-stopped
+    stop_grace_period: 75s
+    command: ["worker"]
+    expose:
+      - "8081"
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *backend-environment
+      TASK_QUEUE_BACKEND: ${TASK_QUEUE_BACKEND:-streams}
+      WORKER_MONITOR_TOKEN: ${WORKER_MONITOR_TOKEN:?WORKER_MONITOR_TOKEN is required}
+      TASK_CONCURRENCY: ${TASK_CONCURRENCY:-10}
+      TASK_SCHEDULE: ${TASK_SCHEDULE:-0 8 * * *}
+      CAIYUN_MAIL_MUTUAL_MAX_SENDS_PER_RUN: ${CAIYUN_MAIL_MUTUAL_MAX_SENDS_PER_RUN:-20}
+      CAIYUN_TASK_SHAKE_TIMES: ${CAIYUN_TASK_SHAKE_TIMES:-3}
+      CAIYUN_TASK_SHAKE_DELAY_MS: ${CAIYUN_TASK_SHAKE_DELAY_MS:-1500}
+      WORKER_MONITOR_HOST: ${WORKER_MONITOR_HOST:-0.0.0.0}
+      WORKER_MONITOR_PORT: ${WORKER_MONITOR_PORT:-8081}
+      WORKER_MONITOR_ALLOW_PLAINTEXT: ${WORKER_MONITOR_ALLOW_PLAINTEXT:-true}
+      INSTANCE_ID: compose-worker
+    networks: [caiyun-network]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/readyz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1g
+          cpus: "1.5"
+
+  backend-admin-init:
+    logging: *default-logging
+    <<: *backend-image
+    restart: "no"
+    command: ["bootstrap-admin"]
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *backend-environment
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:?BOOTSTRAP_ADMIN_USERNAME is required}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?BOOTSTRAP_ADMIN_PASSWORD is required}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+    networks: [caiyun-network]
+
+  notify-admin:
+    logging: *default-logging
+    image: caiyun-notify-admin:local
+    build:
+      context: .
+      dockerfile: notify-admin/Dockerfile
+    container_name: caiyun-notify-admin
+    restart: unless-stopped
+    environment:
+      CAIYUN_VAR_DIR: /data
+      BACKEND_URL: http://backend-api:8080
+      PORT: "8089"
+      TZ: Asia/Shanghai
+    volumes:
+      # 只为了读写 notify.json / scripts.log / state，不碰数据库
+      - ./:/data:rw
+    networks: [caiyun-network]
+    depends_on:
+      backend-api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8089/api/health',timeout=3).status==200 else 1)\"",]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.25"
+
+  frontend:
+    logging: *default-logging
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: caiyun-frontend
+    restart: unless-stopped
+    ports:
+      - "${CAIYUN_BIND_ADDRESS:-127.0.0.1}:${CAIYUN_HTTP_PORT:-8790}:8080"
+    depends_on:
+      backend-api:
+        condition: service_healthy
+      backend-admin-init:
+        condition: service_completed_successfully
+    environment:
+      NGINX_TRUSTED_PROXIES: ${TRUSTED_INGRESS_PROXIES:-${CAIYUN_DOCKER_GATEWAY:-172.32.139.1}}
+    networks:
+      caiyun-network:
+        ipv4_address: ${CAIYUN_FRONTEND_IP:-172.32.139.10}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.25"
+
+volumes:
+  mysql-data:
+  redis-data:
+
+networks:
+  caiyun-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${CAIYUN_DOCKER_SUBNET:-172.32.139.0/24}
+          gateway: ${CAIYUN_DOCKER_GATEWAY:-172.32.139.1}

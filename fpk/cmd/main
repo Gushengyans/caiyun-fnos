@@ -1,0 +1,377 @@
+#!/bin/bash
+# 云盘签到助手（caiyun）— fnOS 生命周期入口：start / stop / status
+#
+# 全部安装与启动逻辑都在这里，install_callback 只负责把向导参数落盘。
+# 这样做的好处：安装、升级、重启、崩溃恢复走的是同一条幂等路径，
+# 不会出现"装完能跑、重启就废"的两套代码。
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./_common
+. "${SELF_DIR}/_common"
+
+DOCKER=""
+READY_TIMEOUT="${CAIYUN_READY_TIMEOUT:-600}"
+
+_env_keep() { # $1=key $2=默认值（为空时才生成）
+    local v
+    v="$(_env_get "$1")"
+    if [ -n "$v" ]; then
+        printf '%s' "$v"
+    else
+        printf '%s' "$2"
+    fi
+}
+
+collect_origins() {
+    # ALLOWED_ORIGINS 是精确字符串匹配（后端 isAllowedOrigin 只做相等比较），
+    # 漏掉一个来源，页面能打开但所有接口都会 403「跨域来源未被允许」。
+    #
+    # 要覆盖的访问方式：
+    #   ① 本机各网卡的 IPv4（LAN / VPN / 用户自己建的网桥）
+    #   ② 主机名（hostname、hostname.local）
+    #   ③ 反代挂在 80 端口时 Origin 不带端口
+    #   ④ 用户自己在 allowed-origins.extra 里补的域名（DDNS / HTTPS 反代）
+    #
+    # 关键坑：不能一刀切排除 br-*。飞牛开了虚拟机后主网卡可能就叫 br-eth0，
+    # 把主 LAN IP 排掉等于把自己锁门外（真实踩过）。
+    # 只排除 Docker 自建的网桥：br- 后跟正好 12 位十六进制。
+    local port="$1" entry dev ip out="" kept_ips="" kept=0 extras h
+
+    _is_docker_if() {
+        case "$1" in
+            docker0|veth*|virbr*|lo) return 0 ;;
+            br-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                return 0 ;;
+        esac
+        return 1
+    }
+
+    while IFS='|' read -r dev ip; do
+        [ -z "$dev" ] && continue
+        ip="${ip%%/*}"
+        case "$ip" in 127.*|169.254.*|"") continue ;; esac
+        _is_docker_if "$dev" && continue
+        kept_ips="${kept_ips}${ip}"$'\n'
+        kept=$(( kept + 1 ))
+    done <<EOF
+$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2"|"$4}')
+EOF
+
+    # 安全网：一个地址都没识别出来（网卡命名超出预期），宁可多给也不锁死
+    if [ "$kept" = "0" ]; then
+        log "未识别到非 docker 网卡，ALLOWED_ORIGINS 回退为全部 global 地址"
+        kept_ips="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1)"
+    fi
+
+    while IFS= read -r ip; do
+        [ -z "$ip" ] && continue
+        out="${out},http://${ip}:${port}"
+    done <<< "$kept_ips"
+
+    h="$(hostname 2>/dev/null)"
+    if [ -n "$h" ]; then
+        out="${out},http://${h}:${port},http://${h}.local:${port}"
+    fi
+
+    # 反代挂 80 端口：Origin 不带端口号
+    while IFS= read -r ip; do
+        [ -z "$ip" ] && continue
+        out="${out},http://${ip}"
+    done <<< "$kept_ips"
+
+    extras="${TRIM_PKGVAR}/allowed-origins.extra"
+    if [ -f "$extras" ]; then
+        while IFS= read -r entry; do
+            entry="$(printf '%s' "$entry" | tr -d ' \r\t')"
+            case "$entry" in ''|'#'*) continue ;; esac
+            out="${out},${entry}"
+        done < "$extras"
+    fi
+
+    out="http://127.0.0.1:${port},http://localhost:${port}${out}"
+    printf '%s' "$out" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -
+}
+
+ensure_env() {
+    local port="" subnet="" gw="" origins="" tmp="" admin_user admin_pw
+
+    mkdir -p "$TRIM_PKGVAR" "$DATA_DIR/mysql" "$DATA_DIR/redis" "$BACKUP_DIR" 2>/dev/null
+
+    port="$(_env_get CAIYUN_HTTP_PORT)"
+    [ -z "$port" ] && port="$(_install_conf_get HTTP_PORT)"
+    [ -z "$port" ] && port="$DEFAULT_HTTP_PORT"
+
+    subnet="$(_env_get CAIYUN_DOCKER_SUBNET)"
+    if [ -z "$subnet" ]; then
+        subnet="$(pick_subnet)"
+        log "自动选择 docker 子网: $subnet"
+    fi
+    case "$subnet" in
+        *.*.*.*/*) gw="$(printf '%s' "${subnet%/*}" | awk -F. '{printf "%s.%s.%s.1",$1,$2,$3}')" ;;
+    esac
+
+    origins="$(collect_origins "$port")"
+
+    admin_user="$(_env_keep BOOTSTRAP_ADMIN_USERNAME "$(_install_conf_get ADMIN_USER)")"
+    [ -z "$admin_user" ] && admin_user="admin"
+    admin_pw="$(_env_keep BOOTSTRAP_ADMIN_PASSWORD "$(_install_conf_get ADMIN_PASSWORD)")"
+    [ -z "$admin_pw" ] && admin_pw="$(gen_pass 16)"
+
+    # 已有 .env 时只刷新路径/来源/子网相关字段，其余密钥原样保留：
+    # DATA_ENCRYPTION_KEYS 一变，库里已存的账号手机号/凭证密文就再也解不开。
+    tmp="$(mktemp "${TRIM_PKGVAR}/.env.XXXXXX")" || fail "无法在 ${TRIM_PKGVAR} 写入"
+    chmod 600 "$tmp" 2>/dev/null || true
+    {
+        echo "# 本文件由 FPK 首次启动生成，含全部密钥。请勿删除、勿外传。"
+        echo "# 备份应用 = 打包 $(dirname "$DATA_DIR") 整个目录（含本文件）。"
+        echo "CAIYUN_HTTP_PORT=${port}"
+        echo "CAIYUN_BIND_ADDRESS=$(_env_keep CAIYUN_BIND_ADDRESS "0.0.0.0")"
+        echo "CAIYUN_DATA_DIR=${DATA_DIR}"
+        echo "CAIYUN_APP_DIR=${TRIM_APPDEST}"
+        echo "CAIYUN_DOCKER_SUBNET=${subnet}"
+        echo "CAIYUN_DOCKER_GATEWAY=${gw}"
+        echo "TRUSTED_PROXIES=$(_env_keep TRUSTED_PROXIES "$subnet")"
+        echo "TRUSTED_INGRESS_PROXIES=$(_env_keep TRUSTED_INGRESS_PROXIES "$gw")"
+        echo "ALLOWED_ORIGINS=${origins}"
+        echo "COOKIE_SECURE=$(_env_keep COOKIE_SECURE "false")"
+        echo "APP_ENV=production"
+        echo "CAIYUN_BACKEND_IMAGE=caiyun-backend:local"
+        echo "CAIYUN_FRONTEND_IMAGE=caiyun-frontend:latest"
+        echo "MYSQL_ROOT_PASSWORD=$(_env_keep MYSQL_ROOT_PASSWORD "$(gen_pass 24)")"
+        echo "MYSQL_USER=caiyun_app"
+        echo "MYSQL_PASSWORD=$(_env_keep MYSQL_PASSWORD "$(gen_pass 24)")"
+        echo "REDIS_PASSWORD=$(_env_keep REDIS_PASSWORD "$(gen_pass 24)")"
+        echo "JWT_SECRET=$(_env_keep JWT_SECRET "$(gen_hex 32)")"
+        echo "JWT_ISSUER=caiyun-api"
+        echo "JWT_AUDIENCE=caiyun-web"
+        echo "JWT_ACCESS_TTL=15m"
+        echo "JWT_REFRESH_TTL=720h"
+        echo "DATA_ENCRYPTION_CURRENT_VERSION=v1"
+        echo "DATA_ENCRYPTION_KEYS=$(_env_keep DATA_ENCRYPTION_KEYS "v1=$(gen_hex 32)")"
+        echo "API_MONITOR_TOKEN=$(_env_keep API_MONITOR_TOKEN "$(gen_hex 24)")"
+        echo "WORKER_MONITOR_TOKEN=$(_env_keep WORKER_MONITOR_TOKEN "$(gen_hex 24)")"
+        echo "BOOTSTRAP_ADMIN_USERNAME=${admin_user}"
+        echo "BOOTSTRAP_ADMIN_PASSWORD=${admin_pw}"
+        echo "TASK_SCHEDULE=$(_env_keep TASK_SCHEDULE "0 8 * * *")"
+        echo "TASK_CONCURRENCY=$(_env_keep TASK_CONCURRENCY "10")"
+    } > "$tmp"
+
+    mv -f "$tmp" "$ENV_FILE" || fail "写入 ${ENV_FILE} 失败"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+}
+
+image_tag_for() {
+    # tar 内的 RepoTags 就是这些值，必须完全一致；写成别的名字会导致
+    # load 成功、存在性检查却判定缺失，从而被误报为"导入失败"。
+    case "$1" in
+        caiyun-backend)  echo "caiyun-backend:local" ;;
+        caiyun-frontend) echo "caiyun-frontend:latest" ;;
+        mysql)           echo "mysql:8.0" ;;
+        redis)           echo "redis:7.0" ;;
+        *)               echo "" ;;
+    esac
+}
+
+REQUIRED_IMAGES="caiyun-backend:local caiyun-frontend:latest mysql:8.0 redis:7.0"
+
+_image_present() { "$DOCKER" image inspect "$1" >/dev/null 2>&1; }
+
+# 兼容首版包：早期版本把前端记成 :local，两边互相补一个 tag，避免升级后互相找不到。
+normalize_image_tags() {
+    if ! _image_present caiyun-frontend:latest && _image_present caiyun-frontend:local; then
+        "$DOCKER" tag caiyun-frontend:local caiyun-frontend:latest >/dev/null 2>&1 || true
+    fi
+    if ! _image_present caiyun-frontend:local && _image_present caiyun-frontend:latest; then
+        "$DOCKER" tag caiyun-frontend:latest caiyun-frontend:local >/dev/null 2>&1 || true
+    fi
+}
+
+ensure_images() {
+    local src="$TRIM_APPDEST/images" tar base img errf detail="" missing=""
+    errf="$(mktemp 2>/dev/null || echo "/tmp/caiyun-img-err.$$")"
+
+    if [ -d "$src" ]; then
+        for tar in "$src"/*.tar.gz; do
+            [ -f "$tar" ] || continue
+            base="$(basename "$tar" .tar.gz)"
+            img="$(image_tag_for "$base")"
+            [ -z "$img" ] && continue
+            _image_present "$img" && continue
+            log "导入内置镜像 $img（$tar）"
+            if ! "$DOCKER" load -i "$tar" >>"$APP_LOG" 2>"$errf"; then
+                detail="${img}: $(tail -n 2 "$errf" 2>/dev/null | tr '\n' ' ' | cut -c1-160)"
+                log "镜像导入失败 -> $detail"
+            fi
+        done
+    else
+        log "未找到镜像目录 ${src}"
+    fi
+    rm -f "$errf" 2>/dev/null
+
+    normalize_image_tags
+
+    # 兜底：公开镜像允许现场拉取；自建镜像不在任何 registry 上，只能靠安装包。
+    for img in $REQUIRED_IMAGES; do
+        _image_present "$img" && continue
+        case "$img" in
+            mysql:*|redis:*)
+                log "缺少 $img，尝试从镜像源拉取"
+                if "$DOCKER" pull "$img" >>"$APP_LOG" 2>&1 && _image_present "$img"; then
+                    continue
+                fi
+                ;;
+        esac
+        missing="${missing} ${img}"
+    done
+
+    if [ -n "$missing" ]; then
+        IMAGE_FAIL_MISSING="$missing"
+        IMAGE_FAIL_DETAIL="$detail"
+        return 1
+    fi
+    return 0
+}
+
+# 内置镜像全部导入成功后回收 tar，安装目录从 ~1.1G 降到 ~700M。
+# 只有在 4 个镜像都确认存在时才删，避免删完发现导入不全。
+reclaim_image_tars() {
+    local src="$TRIM_APPDEST/images" tar
+    [ -d "$src" ] || return 0
+    [ -n "$(ls -A "$src" 2>/dev/null)" ] || return 0
+    log "镜像已全部就位，回收安装包内的镜像 tar"
+    rm -f "$src"/*.tar.gz 2>/dev/null || true
+    rmdir "$src" 2>/dev/null || true
+}
+
+port_in_use() {
+    local p="$1"
+    if command -v ss >/dev/null 2>&1; then
+        ss -ltn 2>/dev/null | awk 'NR>1{print $4}' | grep -qE "[:.]${p}\$"
+        return $?
+    fi
+    return 1
+}
+
+port_owner_is_self() {
+    local p="$1" pids pid cmd
+    command -v ss >/dev/null 2>&1 || return 1
+    pids="$(ss -ltnp 2>/dev/null | grep -E "[:.]${p}[[:space:]]" | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u)"
+    [ -z "$pids" ] && return 1
+    for pid in $pids; do
+        cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)"
+        case "$cmd" in
+            *docker-proxy*|*docker*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+containers_running() {
+    local name state
+    for name in caiyun-mysql caiyun-redis caiyun-api caiyun-worker caiyun-frontend; do
+        state="$("$DOCKER" inspect -f '{{.State.Status}}' "$name" 2>/dev/null)"
+        [ "$state" = "running" ] || return 1
+    done
+    return 0
+}
+
+wait_ready() {
+    local port="$1" i=0 code=""
+    while [ "$i" -lt "$((READY_TIMEOUT / 3))" ]; do
+        code="$(curl -s -o /dev/null -m 3 -w '%{http_code}' "http://127.0.0.1:${port}/" 2>/dev/null)"
+        [ "$code" = "200" ] || [ "$code" = "304" ] && return 0
+        sleep 3
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 装完即用：把「跑完推送」「连败自动下架」挂到 root cron。
+# 幂等——manage.sh 用标记块替换，重复启动不会重复添加。
+install_auto_cron() {
+    local mgr="${TRIM_APPDEST}/manage.sh"
+    [ -x "$mgr" ] || return 0
+    command -v crontab >/dev/null 2>&1 || { log "无 crontab，跳过定时任务安装"; return 0; }
+    if "$mgr" install-cron >>"$APP_LOG" 2>&1; then
+        log "已安装定时任务（推送/自动下架）"
+    else
+        log "安装定时任务失败（不影响签到主功能，可稍后手动执行 manage.sh install-cron）"
+    fi
+}
+
+do_start() {
+    local port
+    DOCKER="$(docker_bin)" || fail "未找到 docker 命令：本应用需要 fnOS 自带的应用容器（Docker）支持"
+    [ -f "$COMPOSE_FILE" ] || fail "缺少 compose 文件：${COMPOSE_FILE}（安装包不完整，请重新安装）"
+    "$DOCKER" info >/dev/null 2>&1 || fail "Docker 服务未运行：请先在 fnOS「应用中心 - Docker」里启动容器服务"
+
+    ensure_env
+    port="$(_env_get CAIYUN_HTTP_PORT)"
+    [ -z "$port" ] && port="$DEFAULT_HTTP_PORT"
+
+    if ! ensure_images; then
+        fail "内置镜像未就绪，缺少：${IMAGE_FAIL_MISSING:-未知}。${IMAGE_FAIL_DETAIL:-请检查磁盘剩余空间后重新安装本应用}"
+    fi
+
+    if port_in_use "$port" && ! port_owner_is_self "$port"; then
+        fail "端口 ${port} 已被其他程序占用：请先释放该端口（或修改 ${ENV_FILE} 里的 CAIYUN_HTTP_PORT 后重启应用）"
+    fi
+
+    log "启动 compose stack（port=${port}）"
+    if ! compose up -d >>"$APP_LOG" 2>&1; then
+        log "compose up 失败，最近日志："
+        tail -n 40 "$APP_LOG" >&2 2>/dev/null || true
+        fail "容器启动失败，详见 ${APP_LOG}"
+    fi
+
+    if ! wait_ready "$port"; then
+        # 弱性能设备首次初始化可能超过 10 分钟。只要 5 个容器都还在跑，
+        # 就按"启动中"处理，不要弹错误卡片吓用户。
+        if containers_running; then
+            log "超过 ${READY_TIMEOUT}s 仍未返回 200，但容器均在运行，判定为启动中"
+            write_access_info
+            exit 0
+        fi
+        fail "服务未能启动：$(grep -iE 'error|failed|denied|no space' "$APP_LOG" 2>/dev/null | tail -n 2 | tr '\n' ' ' | cut -c1-200)"
+    fi
+
+    reclaim_image_tars
+    write_access_info
+    install_auto_cron
+    log "启动完成：http://127.0.0.1:${port}/"
+    exit 0
+}
+
+do_stop() {
+    DOCKER="$(docker_bin)" || exit 0
+    if [ -f "$COMPOSE_FILE" ] && [ -f "$ENV_FILE" ]; then
+        compose stop -t 75 >>"$APP_LOG" 2>&1 || true
+    fi
+    # compose 文件丢了也要能停干净（例如升级中断）
+    local name
+    for name in caiyun-frontend caiyun-api caiyun-worker caiyun-admin-init caiyun-migrate caiyun-redis caiyun-mysql; do
+        "$DOCKER" stop "$name" >/dev/null 2>&1 || true
+    done
+    log "已停止"
+    exit 0
+}
+
+do_status() {
+    DOCKER="$(docker_bin)" || exit 3
+    local port
+    port="$(_env_get CAIYUN_HTTP_PORT)"
+    [ -z "$port" ] && port="$DEFAULT_HTTP_PORT"
+    containers_running || exit 3
+    curl -s -o /dev/null -m 3 -w '' "http://127.0.0.1:${port}/" 2>/dev/null || exit 4
+    exit 0
+}
+
+case "$1" in
+    start)  do_start ;;
+    stop)   do_stop ;;
+    status) do_status ;;
+    *)
+        echo "Usage: $0 {start|stop|status}" > "${START_ERR}" 2>/dev/null
+        exit 1
+        ;;
+esac

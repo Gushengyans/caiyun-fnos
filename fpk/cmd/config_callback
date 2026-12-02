@@ -1,0 +1,10 @@
+#!/bin/bash
+# fnOS config_callback：本应用不提供"重新配置"向导（管理密码在 Web 界面里改，
+# 端口在 .env 里改），这里只记录参数供排障。
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./_common
+. "${SELF_DIR}/_common"
+
+log "=== config_callback uid=$(id -u) ==="
+log "参数: $(env | grep -i '^wizard_' | sed 's/\(PASSWORD\|PASS\|KEY\)=.*/\1=***/I' | tr '\n' ' ')"
+exit 0

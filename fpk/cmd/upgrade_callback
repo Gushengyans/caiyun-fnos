@@ -1,0 +1,13 @@
+#!/bin/bash
+# fnOS upgrade_callback：数据目录与 .env 全部沿用，只记录，真正拉起交给 cmd/main start。
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./_common
+. "${SELF_DIR}/_common"
+
+log "=== upgrade_callback ==="
+if [ -s "$ENV_FILE" ]; then
+    log "沿用既有 .env（密钥/子网/账号数据不变）"
+else
+    log "未发现既有 .env：按全新安装处理"
+fi
+exit 0

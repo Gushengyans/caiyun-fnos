@@ -1,0 +1,28 @@
+#!/bin/bash
+# fnOS install_callback：把安装向导填的管理密码落盘，供 cmd/main 首次启动时生成 .env。
+# 注意：这里【不】生成 .env，也不启动容器——放在 main 里做，保证安装/升级/重启同一条幂等路径。
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./_common
+. "${SELF_DIR}/_common"
+
+mkdir -p "$TRIM_PKGVAR" 2>/dev/null
+log "=== install_callback uid=$(id -u) user=$(id -un) ==="
+log "向导参数: $(env | grep -i '^wizard_' | sed 's/\(PASSWORD\|PASS\|KEY\)=.*/\1=***/I' | tr '\n' ' ')"
+
+_pw="${wizard_admin_password:-}"
+if [ -n "$_pw" ]; then
+    umask 077
+    {
+        echo "ADMIN_USER=admin"
+        echo "ADMIN_PASSWORD=${_pw}"
+    } > "${INSTALL_CONF}.tmp" && mv -f "${INSTALL_CONF}.tmp" "$INSTALL_CONF"
+    chmod 600 "$INSTALL_CONF" 2>/dev/null || true
+    log "已保存向导设置的管理密码"
+fi
+
+# 兜底：若已有 .env（升级/重装覆盖场景），不要在 install.conf 里留过期密码
+if [ -s "$ENV_FILE" ] && [ -s "$INSTALL_CONF" ]; then
+    log "检测到已有 .env，保留既有密钥与账号数据"
+fi
+
+exit 0

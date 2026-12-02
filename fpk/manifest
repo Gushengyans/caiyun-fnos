@@ -1,0 +1,16 @@
+appname               = caiyun
+version               = 1.1.2-5
+display_name          = 云盘签到助手
+desc                  = 中国移动云盘自动签到与任务助手：每天定时登录你添加的云盘账号，自动完成签到、翻倍、领取气泡豆与各类日常任务，把云朵攒起来。全部逻辑在 NAS 上以容器方式运行，无需开电脑、无需手机常驻。内置 Web 管理界面（默认 8790），安装包自带全部镜像，不含任何账号数据。
+maintainer            = caiyun
+maintainer_url        = https://github.com/3238614968/caiyun
+source                = thirdparty
+platform              = x86
+os_min_version        = 1.2.0
+ctl_stop              = true
+service_port          = 8790
+checkport             = false
+desktop_uidir         = ui
+desktop_applaunchname = caiyun.main
+changelog             = 1.1.2-5：推送降噪——咪咕饭点/晚安这类 12:00 与 22:00 窗口的短任务不再单独推送汇总（每天少 6–10 条噪音）；长跑却无任务记录的反常情况仍会推送并标注。
+checksum              = e9a24a9c10914a7bea5c4a0071865a1b

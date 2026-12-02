@@ -1,0 +1,36 @@
+# ---- 密钥与运行数据，全部不要提交 ----
+.env
+.env.bak
+.env.before-restore
+notify.json
+notify.json.invalid-*
+wxpusher.json
+webhook.url
+admin.pass
+admin-credentials.txt
+allowed-origins.extra
+
+# ---- 运行期状态 ----
+state/
+backups/
+data/
+*.log
+scripts.log
+
+# ---- 上游发行产物（由 scripts/fetch-release.sh 下载）----
+backend/caiyun-linux
+frontend/*
+!frontend/Dockerfile
+.release/
+
+# ---- 打包产物 ----
+*.fpk
+app.tgz
+images/*.tar.gz
+images/
+
+# ---- 杂项 ----
+__pycache__/
+*.pyc
+.DS_Store
+node_modules/

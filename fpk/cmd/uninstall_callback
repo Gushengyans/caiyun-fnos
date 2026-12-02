@@ -1,0 +1,24 @@
+#!/bin/bash
+# fnOS uninstall_callback：停容器、删容器与专用网络，但【默认保留】数据目录。
+#
+# 为什么保留：DATA_ENCRYPTION_KEYS 与 MySQL 数据是配对的，删了就等于
+# 把所有已添加的云盘账号一次性废掉。用户重新安装后能直接接着用。
+# 真要清空，用户自己删 $TRIM_PKGVAR（access-info.txt 里写了路径）。
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./_common
+. "${SELF_DIR}/_common"
+
+log "=== uninstall_callback ==="
+DOCKER="$(docker_bin)" || { log "docker 不存在，跳过"; exit 0; }
+
+if [ -f "$COMPOSE_FILE" ] && [ -f "$ENV_FILE" ]; then
+    compose down --remove-orphans >>"$APP_LOG" 2>&1 || true
+fi
+
+for name in caiyun-frontend caiyun-api caiyun-worker caiyun-admin-init caiyun-migrate caiyun-redis caiyun-mysql; do
+    "$DOCKER" rm -f "$name" >/dev/null 2>&1 || true
+done
+"$DOCKER" network rm caiyun-network >/dev/null 2>&1 || true
+# 镜像保留：重装无需再导入 1G 镜像；系统清理时会被 docker 自行回收
+log "已移除容器与网络，保留数据目录 ${TRIM_PKGVAR}"
+exit 0

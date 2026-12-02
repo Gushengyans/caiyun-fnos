@@ -1,0 +1,18 @@
+#!/bin/bash
+# fnOS install_init：落盘前的硬前置检查。任一不满足直接中止安装并提示原因。
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=./_common
+. "${SELF_DIR}/_common"
+
+command -v docker >/dev/null 2>&1 || fail "未检测到 Docker：请先在 fnOS「应用中心」安装并启动「Docker / 容器」服务后再安装本应用"
+docker info >/dev/null 2>&1 || fail "Docker 服务未运行：请先在 fnOS「应用中心 - Docker」里启动容器服务后再安装"
+command -v curl >/dev/null 2>&1 || fail "缺少 curl 命令（fnOS 自带，异常）"
+
+# 4 个镜像展开后约 1.1G，加上数据库增长，留 3G 余量
+_needed_mb=3072
+_avail_mb="$(df -Pm "${TRIM_PKGVAR%/*}" 2>/dev/null | awk 'NR==2{print $4}')"
+if [ -n "$_avail_mb" ] && [ "$_avail_mb" -lt "$_needed_mb" ] 2>/dev/null; then
+    fail "磁盘空间不足：安装需要至少 ${_needed_mb}MB 可用空间（当前 ${_avail_mb}MB）"
+fi
+
+exit 0

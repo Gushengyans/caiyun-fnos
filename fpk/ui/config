@@ -1,0 +1,24 @@
+{
+    ".url": {
+        "caiyun.main": {
+            "title": "云盘签到助手",
+            "desc": "移动云盘自动签到 / 做任务 / 领云朵",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "http",
+            "port": "8790",
+            "url": "/",
+            "allUsers": false
+        },
+        "caiyun.notify": {
+            "title": "通知设置",
+            "desc": "推送渠道 / 事件开关 / 自动下架参数",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "http",
+            "port": "8790",
+            "url": "/notify/",
+            "allUsers": false
+        }
+    }
+}

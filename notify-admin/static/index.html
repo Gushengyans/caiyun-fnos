@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>通知设置 · 云盘助手</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="login" class="login-wrap hide">
+  <div class="card login-card">
+    <div class="brand">
+      <div class="brand-icon">☁</div>
+      <h1>通知设置</h1>
+      <p class="muted">用面板的管理员账号登录</p>
+    </div>
+    <label class="field"><span>用户名</span><input id="lg-user" value="admin" autocomplete="username"></label>
+    <label class="field"><span>密码</span><input id="lg-pass" type="password" autocomplete="current-password"></label>
+    <button id="lg-btn" class="btn primary block">登录</button>
+    <p id="lg-msg" class="msg"></p>
+  </div>
+</div>
+
+<div id="app" class="hide">
+  <header class="topbar">
+    <div class="topbar-title">通知设置</div>
+    <div class="topbar-right">
+      <span id="who" class="muted"></span>
+      <button id="logout" class="btn ghost small">退出</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="banner" class="banner hide"></div>
+
+    <section class="card">
+      <h2>总开关</h2>
+      <label class="switch-row">
+        <span>
+          <b>启用通知</b>
+          <small class="muted">关掉后不再推送任何消息（签到、备份等照常运行）</small>
+        </span>
+        <input type="checkbox" id="enabled">
+      </label>
+    </section>
+
+    <section class="card">
+      <h2>推送渠道</h2>
+      <div class="field">
+        <span>渠道类型</span>
+        <select id="ch-type">
+          <option value="wxpusher">WxPusher（推荐，走独立 HTTP 接口）</option>
+          <option value="webhook">自定义 Webhook（POST JSON）</option>
+          <option value="none">不推送</option>
+        </select>
+      </div>
+
+      <div id="wx-box">
+        <label class="field">
+          <span>AppToken</span>
+          <input id="ch-token" placeholder="AT_xxxxxxxx" autocomplete="off">
+        </label>
+        <p class="hint" id="token-hint"></p>
+        <label class="field">
+          <span>接收人 UID（多个用逗号分隔）</span>
+          <input id="ch-uids" placeholder="UID_xxxxxxxx">
+        </label>
+        <p class="hint">在 wxpusher.zjiecode.com 建应用拿 AppToken，扫码关注后拿 UID。</p>
+      </div>
+
+      <div id="wh-box" class="hide">
+        <label class="field">
+          <span>Webhook 地址</span>
+          <input id="ch-webhook" placeholder="https://example.com/hook">
+        </label>
+        <p class="hint">会 POST <code>{"title":"…","content":"…","text":"…"}</code></p>
+      </div>
+
+      <button id="test-btn" class="btn secondary">发送测试消息</button>
+    </section>
+
+    <section class="card">
+      <h2>推送哪些事件</h2>
+      <label class="switch-row"><span><b>跑批完成汇总</b><small class="muted">每天定时任务跑完后，把所有账号合成一条</small></span><input type="checkbox" id="ev-batch"></label>
+      <label class="switch-row"><span><b>连败任务自动下架</b><small class="muted">真的下架了任务才推，没下架不打扰</small></span><input type="checkbox" id="ev-autotune"></label>
+      <label class="switch-row"><span><b>异常告警</b><small class="muted">跑了很久却一条任务记录都没有（通常是凭证失效）</small></span><input type="checkbox" id="ev-anomaly"></label>
+    </section>
+
+    <section class="card">
+      <h2>跑批参数</h2>
+      <label class="field">
+        <span>静默期（秒）</span>
+        <input id="bat-idle" type="number" min="30" max="3600" step="30">
+      </label>
+      <p class="hint">最后一批账号结束后再等这么久才发送，用于把多个账号合成一条。默认 180。</p>
+      <label class="field">
+        <span>回溯窗口（小时）</span>
+        <input id="bat-lookback" type="number" min="1" max="72">
+      </label>
+      <p class="hint">只统计最近这么多小时内完成的批次。</p>
+      <label class="field">
+        <span>不推送的任务类型</span>
+        <input id="bat-skip" placeholder="migu_noon,migu_night">
+      </label>
+      <p class="hint">这些任务由独立时间窗触发、每次只跑几十秒，混进汇总会变成噪音。多个用逗号分隔。</p>
+    </section>
+
+    <section class="card">
+      <h2>自动下架</h2>
+      <label class="switch-row">
+        <span><b>启用自动下架</b><small class="muted">关闭后只做预演，不会动任何任务开关</small></span>
+        <input type="checkbox" id="at-enabled">
+      </label>
+      <label class="field">
+        <span>连续失败天数</span>
+        <input id="at-days" type="number" min="1" max="14">
+      </label>
+      <p class="hint">最近 N 天每天都失败、且从未成功过的任务会被自动下架。</p>
+    </section>
+
+    <div class="actions">
+      <button id="save-btn" class="btn primary block">保存设置</button>
+    </div>
+
+    <section class="card">
+      <h2>最近记录 <button id="reload-btn" class="btn ghost small">刷新</button></h2>
+      <p id="undelivered" class="hint"></p>
+      <pre id="recent" class="logbox"></pre>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast hide"></div>
+<script src="app.js"></script>
+</body>
+</html>

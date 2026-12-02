@@ -1,0 +1,199 @@
+#!/bin/bash
+# 云盘签到助手（caiyun）— fnOS 生命周期脚本共享库，由 cmd/* 通过 source 引入。
+#
+# 设计要点（改前必读）：
+#   1. 所有持久状态都在 $TRIM_PKGVAR（/volN/@appdata/caiyun），不写死卷号。
+#      .env 只在这里生成一次，之后每次启动复用——丢了 DATA_ENCRYPTION_KEYS
+#      已存账号的密文就无法解密，这是本包最不可再生的东西。
+#   2. 安装包（FPK）里【不含】任何账号数据：没有 .env、没有 MySQL 数据卷、
+#      没有 admin 密码。首次启动现场生成全部随机密钥，用户自己设管理密码。
+#   3. Docker 网络子网现场探测空闲段，避免和 NAS 上已有网络冲突。
+#      本机上 172.17.0.0/16 等段常被占用，硬编码会直接起不来。
+#   4. 所有 docker 命令都带 --project-directory "$PKGVAR"，compose 里的相对路径
+#      就都落在数据目录，应用目录保持只读语义，升级不会污染数据。
+
+APPNAME="caiyun"
+DEFAULT_HTTP_PORT="8790"
+
+_resolve_paths() {
+    local appdir="" vol="" v
+    appdir="$(readlink -f "/var/apps/${APPNAME}/target" 2>/dev/null || true)"
+    [ -z "$appdir" ] && appdir="$(readlink -f "/var/apps/${APPNAME}" 2>/dev/null || true)"
+    case "$appdir" in
+        /vol[0-9]*/@appcenter/*) vol="$(printf '%s' "$appdir" | cut -d/ -f2)" ;;
+    esac
+    if [ -z "$vol" ]; then
+        for v in /vol[0-9]*; do
+            [ -d "${v}/@appcenter/${APPNAME}" ] && vol="${v#/}" && break
+        done
+    fi
+    [ -z "$vol" ] && vol="vol1"
+    : "${TRIM_APPDEST:=${appdir:-/${vol}/@appcenter/${APPNAME}}}"
+    : "${TRIM_PKGVAR:=/${vol}/@appdata/${APPNAME}}"
+    : "${TRIM_PKGHOME:=/${vol}/@apphome/${APPNAME}}"
+    : "${TRIM_PKGETC:=/${vol}/@appconf/${APPNAME}}"
+    : "${TRIM_PKGTMP:=/${vol}/@apptemp/${APPNAME}}"
+}
+
+_resolve_paths
+
+ENV_FILE="${TRIM_PKGVAR}/.env"
+INSTALL_CONF="${TRIM_PKGVAR}/install.conf"
+ACCESS_INFO="${TRIM_PKGVAR}/access-info.txt"
+COMPOSE_FILE="${TRIM_APPDEST}/compose/docker-compose.yml"
+DATA_DIR="${TRIM_PKGVAR}/data"
+BACKUP_DIR="${TRIM_PKGVAR}/backups"
+APP_LOG="${TRIM_PKGVAR}/app.log"
+START_ERR="${TRIM_TEMP_LOGFILE:-${TRIM_PKGTMP}/start.log}"
+PROJECT="caiyun"
+
+log() {
+    mkdir -p "$TRIM_PKGVAR" 2>/dev/null
+    printf '[%s] %s\n' "$(date '+%F %T')" "$*" >> "$APP_LOG" 2>/dev/null
+}
+
+fail() {
+    log "FAIL: $*"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$*" > "$TRIM_TEMP_LOGFILE" 2>/dev/null
+    fi
+    printf '%s\n' "$*" > "${START_ERR}" 2>/dev/null
+    echo "[caiyun] $*" >&2
+    exit 1
+}
+
+docker_bin() {
+    if command -v docker >/dev/null 2>&1; then
+        echo docker
+        return 0
+    fi
+    return 1
+}
+
+compose() {
+    # $@ = compose 子命令
+    "${DOCKER}" compose -p "$PROJECT" --project-directory "$TRIM_PKGVAR" \
+        -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@"
+}
+
+gen_hex() { # $1 = 字节数
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex "$1"
+    else
+        head -c "$1" /dev/urandom | od -An -tx1 | tr -d ' \n'
+    fi
+}
+
+gen_pass() { # $1 = 字符数，去掉易混字符
+    local n="${1:-20}" s
+    s="$(head -c 512 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c "$n")"
+    [ "${#s}" -ge "$n" ] || s="$(gen_hex "$((n / 2 + 1))" | head -c "$n")"
+    printf '%s' "$s"
+}
+
+detect_lan_ip() {
+    local ip
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | grep -o 'src [0-9.]*' | awk '{print $2}')"
+    if [ -z "$ip" ]; then
+        ip="$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{sub(/\/.*/,"",$2); print $2; exit}')"
+    fi
+    printf '%s' "$ip"
+}
+
+# ---- 子网探测：候选 172.X.139.0/24，跳过任何与现有 docker 网络/主机路由重叠的段 ----
+_ip2int() {
+    local IFS=. a b c d
+    read -r a b c d <<< "$1"
+    printf '%s' "$(( (a << 24) + (b << 16) + (c << 8) + d ))"
+}
+
+_cidr_range() { # 输出 "start end"
+    local cidr="$1" net="${1%/*}" prefix s size
+    prefix="${cidr#*/}"
+    case "$prefix" in ''|*[!0-9]*) return 1 ;; esac
+    s="$(_ip2int "$net" 2>/dev/null)" || return 1
+    [ -z "$s" ] && return 1
+    size=$(( 1 << (32 - prefix) ))
+    printf '%s %s' "$s" "$(( s + size - 1 ))"
+}
+
+_used_cidrs() {
+    local sub
+    if [ -n "${DOCKER:-}" ]; then
+        for sub in $("$DOCKER" network ls -q 2>/dev/null | while read -r id; do
+            "$DOCKER" network inspect "$id" \
+                --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}' 2>/dev/null
+        done); do
+            case "$sub" in */*) echo "$sub" ;; esac
+        done
+    fi
+    ip -4 route 2>/dev/null | awk '$1 ~ /\//{print $1}'
+}
+
+pick_subnet() {
+    local used="" cand s1 e1 u us ue clash second
+    used="$(_used_cidrs | sort -u)"
+    for second in 31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16; do
+        cand="172.${second}.139.0/24"
+        s1="$(_ip2int "172.${second}.139.0")"
+        e1=$(( s1 + 255 ))
+        clash=0
+        for u in $used; do
+            case "$u" in */*) ;; *) continue ;; esac
+            set -- $(_cidr_range "$u" 2>/dev/null) || continue
+            us="$1"; ue="$2"
+            [ -z "$us" ] && continue
+            if [ "$s1" -le "$ue" ] && [ "$us" -le "$e1" ]; then
+                clash=1
+                break
+            fi
+        done
+        [ "$clash" = "0" ] && { printf '%s' "$cand"; return 0; }
+    done
+    printf '%s' "172.31.139.0/24"
+}
+
+_env_get() { # $1 = key
+    [ -f "$ENV_FILE" ] || return 1
+    sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | tail -n 1
+}
+
+_install_conf_get() { # $1 = key
+    [ -f "$INSTALL_CONF" ] || return 1
+    sed -n "s/^$1=//p" "$INSTALL_CONF" 2>/dev/null | tail -n 1
+}
+
+write_access_info() {
+    local port lan_ip pass user
+    port="${CAIYUN_HTTP_PORT:-$DEFAULT_HTTP_PORT}"
+    lan_ip="$(detect_lan_ip)"
+    [ -z "$lan_ip" ] && lan_ip="<NAS-IP>"
+    user="$(_env_get BOOTSTRAP_ADMIN_USERNAME)"
+    pass="$(_env_get BOOTSTRAP_ADMIN_PASSWORD)"
+    mkdir -p "$TRIM_PKGVAR" 2>/dev/null
+    {
+        cat <<EOF
+云盘签到助手 访问信息（本文件由应用首次启动时生成，可删除）
+============================================================
+Web 管理界面：
+    http://${lan_ip}:${port}
+    或  http://127.0.0.1:${port}（本机）
+
+管理账号：
+    用户名：${user:-admin}
+    密码：  ${pass:-（你安装时设置的那个）}
+
+数据目录：${DATA_DIR}
+    数据库 / 加密密钥 / 账号登录态都在这里，备份=打包整个目录
+    密钥文件：${ENV_FILE}（内含 DATA_ENCRYPTION_KEYS，丢了已存账号就解不开了）
+
+日志：
+    docker logs -f caiyun-worker
+    ${APP_LOG}
+
+常用命令（SSH 执行）：
+    sudo ${TRIM_APPDEST}/manage.sh ps|status|logs|run-now|backup|creds
+EOF
+    } > "$ACCESS_INFO" 2>/dev/null
+    chmod 600 "$ACCESS_INFO" 2>/dev/null || true
+}
