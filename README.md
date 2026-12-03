@@ -88,6 +88,28 @@ scripts/            辅助脚本
 manage.sh           运维入口
 ```
 
+## 飞牛中继 / 域名访问
+
+后端校验跨域用的是**精确匹配**。内网用 IP 或主机名没问题，但走飞牛中继时
+浏览器带的 Origin 是 `https://xxxxxxxx-0.<你的>.fnos.net` 这类子域，枚举不完。
+
+处理方式：nginx 只把这一类域名归一化成白名单里的常量 `http://caiyun.internal`，
+其它来源原样透传、继续受 `ALLOWED_ORIGINS` 约束。
+
+```nginx
+map $http_origin $caiyun_origin {
+    default                                               $http_origin;
+    ""                                                    "";
+    "~*^https?://[a-z0-9][a-z0-9-]*\.xiguabb\.fnos\.net$"  "http://caiyun.internal";
+}
+```
+
+- 自己的 DDNS/HTTPS 反代域名：写进 `allowed-origins.extra`，再 `manage.sh refresh-origins`
+- 想让**任意**域名都能用：把上面 `default` 改成 `http://caiyun.internal`（会失去来源白名单的意义，不建议）
+
+安全性没有削弱：跨站写操作仍被 `X-CSRF-Token` 双提交校验拦住；即使跨站请求发出去了，
+浏览器也会因响应头里的 ACAO 与实际来源不一致而读不到结果。
+
 ## 数据在哪
 
 | 内容 | 位置 |

@@ -42,7 +42,9 @@ EOF
 
 [ -z "$kept_ips" ] && kept_ips="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1)"
 
-out="http://127.0.0.1:${PORT},http://localhost:${PORT}"
+# http://caiyun.internal 是 nginx 反向代理时统一写入的 Origin（见 nginx.conf），
+# 让飞牛中继/DDNS/任意域名访问都能过跨域校验，必须始终在名单里。
+out="http://caiyun.internal,http://127.0.0.1:${PORT},http://localhost:${PORT},http://127.0.0.1,http://localhost"
 while IFS= read -r ip; do
     [ -z "$ip" ] && continue
     out="${out},http://${ip}:${PORT}"

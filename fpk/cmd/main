@@ -88,7 +88,10 @@ EOF
         done < "$extras"
     fi
 
-    out="http://127.0.0.1:${port},http://localhost:${port}${out}"
+    # http://caiyun.internal 是 nginx 反代时统一写入的 Origin（见 nginx.conf）。
+    # 飞牛中继的域名是 *.xiguabb.fnos.net 下的任意子域，枚举不完，
+    # 所以由 nginx 归一化成这个常量，保证任意域名访问都能过跨域校验。
+    out="http://caiyun.internal,http://127.0.0.1:${port},http://localhost:${port},http://127.0.0.1,http://localhost${out}"
     printf '%s' "$out" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -
 }
 
