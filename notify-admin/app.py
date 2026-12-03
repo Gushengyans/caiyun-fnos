@@ -46,6 +46,9 @@ nc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(nc)
 
 SESSION_COOKIE = "caiyun_notify_session"
+# 面板的登录态是 HttpOnly cookie，JS 读不到，但浏览器会自动带上。
+# 这里把它转发给后端 /api/v1/auth/me 校验，通过就直接发我们自己的会话，
+# 用户在面板里点了「通知设置」就不用再输一次密码。
 SESSION_TTL = 7 * 24 * 3600
 
 
@@ -70,6 +73,21 @@ def read_session(value: str, secret: str):
         if d.get("exp", 0) < time.time():
             return None
         return d
+    except Exception:
+        return None
+
+
+def backend_user_from_cookie(cookie_header: str):
+    """拿浏览器带的面板 cookie 去问后端是谁，返回用户名或 None。"""
+    if not cookie_header:
+        return None
+    try:
+        req = urllib.request.Request(
+            BACKEND + "/api/v1/auth/me", headers={"Cookie": cookie_header}
+        )
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        return (data.get("data") or {}).get("username")
     except Exception:
         return None
 
@@ -204,6 +222,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    _minted = None
+
     def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False)
@@ -215,6 +235,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
+        if self._minted and not any(k.lower() == "set-cookie" for k in (extra or {})):
+            self.send_header(
+                "Set-Cookie",
+                "%s=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d"
+                % (SESSION_COOKIE, self._minted, SESSION_TTL),
+            )
         self.end_headers()
         try:
             self.wfile.write(data)
@@ -236,7 +262,14 @@ class Handler(BaseHTTPRequestHandler):
             if "=" in part:
                 k, v = part.strip().split("=", 1)
                 if k == SESSION_COOKIE:
-                    return read_session(v, nc.load()["secret"])
+                    s = read_session(v, nc.load()["secret"])
+                    if s:
+                        return s
+        # 没有自己的会话：用面板的登录态兜底，免二次登录
+        user = backend_user_from_cookie(raw)
+        if user:
+            self._minted = make_session(user, nc.load()["secret"])
+            return {"u": user}
         return None
 
     def _need_auth(self):
@@ -262,6 +295,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._static("app.js", "application/javascript; charset=utf-8")
         if path == "/style.css":
             return self._static("style.css", "text/css; charset=utf-8")
+        if path == "/nav-inject.js":
+            # 被 nginx 注入到面板 index.html 里，用来往侧边栏加「通知设置」入口
+            return self._static("nav-inject.js", "application/javascript; charset=utf-8")
         if path == "/api/health":
             return self._send(200, {"ok": True})
         if path == "/api/config":
