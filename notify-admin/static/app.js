@@ -196,7 +196,11 @@
   });
 
   // 返回主面板（/notify/ 是独立页面，没有侧边栏，必须给一条明确出口）
-  function backToPanel() { window.location.href = "/"; }
+  // 回面板必须带一个面板从未缓存过的参数：浏览器可能还留着「注入脚本之前」
+  // 的旧 index.html（当时没有任何缓存头，会按启发式新鲜度反复复用），
+  // 直接跳 / 会命中旧副本 -> 侧边栏少了「通知设置」，看着像要按 F5 才出来。
+  // /?__v=8 这份文档是 no-store 的，拿到之后一直是新的。
+  function backToPanel() { window.location.href = "/?__v=8"; }
   var backBtn = $("back");
   if (backBtn) backBtn.addEventListener("click", backToPanel);
   var backLogin = $("back-login");

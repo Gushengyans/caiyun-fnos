@@ -6,7 +6,7 @@
  * 追加一个菜单项，样式复用 Element Plus 的 el-menu-item，视觉上与原生项一致。
  *
  * 稳健性：
- *   - SPA 路由切换会重渲染，手动插入的节点可能被抹掉 -> MutationObserver 兜底重插
+ *   - SPA 路由切换会重渲染，手动插入的节点可能被抹掉 -> MutationObserver + 定时兜底重插
  *   - 登录页没有侧边栏 -> 直接跳过，不报错
  *   - 找不到菜单结构（上游改版）-> 静默放弃，不影响面板本身
  *   - 兜底入口始终可用：直接访问 /notify/
@@ -15,9 +15,12 @@
   "use strict";
 
   var ITEM_ID = "caiyun-notify-nav";
+  // 线框铃铛：和面板其它菜单项的图标风格（细线）保持一致，实心铃会显得比别的重
   var BELL_SVG =
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">' +
-    '<path fill="currentColor" d="M512 64a64 64 0 0 1 64 64v4.928a384.192 384.192 0 0 1 320 379.072V640l64 128v64H64v-64l64-128v-128.032A384.192 384.192 0 0 1 448 132.928V128a64 64 0 0 1 64-64zm0 896a128 128 0 0 1-128-128h256a128 128 0 0 1-128 128z"/>' +
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" ' +
+    'stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>' +
+    '<path d="M13.73 21a2 2 0 0 1-3.46 0"/>' +
     "</svg>";
 
   function buildItem() {
@@ -42,16 +45,23 @@
     return (
       document.querySelector("aside.sidebar ul.el-menu.sidebar-menu") ||
       document.querySelector("aside.sidebar ul.el-menu") ||
+      document.querySelector("ul.el-menu.sidebar-menu") ||
+      // 侧边栏结构变化时的最后兜底：任意 el-menu
+      document.querySelector("ul.el-menu") ||
       null
     );
   }
 
   function inject() {
-    if (document.getElementById(ITEM_ID)) return true;
+    var existing = document.getElementById(ITEM_ID);
     var menu = findMenu();
     if (!menu) return false;
-    // 沿用第一个菜单项的图标尺寸，避免大小不一
+    // 已经挂上去且没被摘掉 -> 什么都不做
+    if (existing && existing.parentNode === menu) return true;
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+
     var item = buildItem();
+    // 沿用第一个菜单项的图标尺寸，避免大小不一
     var firstIcon = menu.querySelector(".el-menu-item .el-icon");
     if (firstIcon) {
       item.querySelector(".el-icon").style.fontSize = firstIcon.style.fontSize || "";
@@ -62,8 +72,11 @@
     return true;
   }
 
-  // 首屏
+  // 首屏 + 若干次兜底重试（SPA 首帧渲染有延迟，只试一次容易错过）
   inject();
+  [120, 400, 900, 1600, 2600].forEach(function (ms) {
+    setTimeout(inject, ms);
+  });
 
   // 路由切换 / 重新渲染后兜底重插（只观察 childList，开销很小）
   try {
@@ -80,4 +93,12 @@
   } catch (e) {
     /* 老浏览器忽略 */
   }
+
+  // 前进/后退不会触发 childList 变化，单独补一刀
+  window.addEventListener("popstate", function () {
+    setTimeout(inject, 50);
+  });
+  window.addEventListener("hashchange", function () {
+    setTimeout(inject, 50);
+  });
 })();
