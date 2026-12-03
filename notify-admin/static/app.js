@@ -201,6 +201,12 @@
   // 直接跳 / 会命中旧副本 -> 侧边栏少了「通知设置」，看着像要按 F5 才出来。
   // /?__v=8 这份文档是 no-store 的，拿到之后一直是新的。
   function backToPanel() { window.location.href = "/?__v=8"; }
+  // 被主面板用 iframe 嵌进来时（?embed=1）：外层已经有标题和关闭按钮，
+  // 这里再把顶栏和「返回面板」露出来就重复了。
+  var embedded =
+    window.self !== window.top || /[?&]embed=1(&|$)/.test(window.location.search);
+  if (embedded) document.body.classList.add("embed");
+
   var backBtn = $("back");
   if (backBtn) backBtn.addEventListener("click", backToPanel);
   var backLogin = $("back-login");

@@ -149,3 +149,10 @@ input[type="checkbox"]:checked::after { transform: translateX(18px); }
   font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace;
   white-space: pre-wrap; word-break: break-all;
 }
+
+
+/* 被主面板 iframe 嵌入时（/notify/?embed=1）：外层已有标题与关闭按钮，
+   这里不再重复顶栏，也不显示「返回面板」。 */
+body.embed .topbar { display: none; }
+body.embed #back-login { display: none; }
+body.embed main { padding-top: 20px; }
