@@ -1,20 +1,21 @@
-# 云盘助手（caiyun）· 飞牛 fnOS / Docker 部署 + 通知面板
+# 云盘助手（caiyun）· 飞牛 fnOS / Docker（含 ARM64）部署 + 自建安全短信登录 + 通知面板
 
-把中国移动云盘的「每日签到 / 做任务 / 领云朵」搬到 NAS 上跑，附一套可视化通知设置面板。
+把中国移动云盘的「每日签到 / 做任务 / 领云朵 / 兑换」搬到 NAS 或 Linux 服务器上跑，附可视化通知设置面板、自建官方直连短信登录与多账号防关联补丁。
 
-- 上游服务端：[3238614968/caiyun](https://github.com/3238614968/caiyun) v1.1.2（Go，MIT）
-- 本项目做的是**部署与运维层**：Docker 封装、飞牛 FPK 打包、跨域白名单自动维护、
-  跑批推送、连败任务自动下架、实时进度、通知设置面板
+- 上游服务端：[3238614968/caiyun](https://github.com/3238614968/caiyun)（Go，MIT）
+- 本项目做的是**部署、安全加固与运维层**：Docker 封装（兼容 `amd64` 与 `arm64`）、飞牛 FPK 打包、**自建官方直连短信登录（替代第三方中转）**、**多账号独立刷新设备 ID 补丁**、跨域白名单自动维护、跑批推送、连败任务自动下架、实时进度、通知设置面板
 
-> 本仓库**不含**上游二进制与前端产物，也不含任何账号数据。首次部署用
-> `scripts/fetch-release.sh` 从上游 Release 拉取并校验 SHA256。
+> 本仓库**不含**上游二进制与前端产物，也不含任何账号数据。`x86_64` 可用 `scripts/fetch-release.sh` 拉取上游 Release；`arm64`（甲骨文 ARM / 树莓派 / Apple Silicon）或想合入本地补丁，直接用 `scripts/build-arm64.sh` 从上游源码原生编译。
 
 ## 它解决什么问题
 
-上游项目本身能跑，但在 NAS 上长期无人值守时有一堆实际问题，这里逐个补掉了：
+上游项目本身能跑，但在长期无人值守时有一堆实际问题，这里逐个补掉了：
 
 | 问题 | 本项目的做法 |
 | --- | --- |
+| 原版「短信登录」把手机号、验证码与凭据发往第三方中转 `ydyp.apisky.cn` | 内置 **`sms-local/`** 容器直连中国移动官方（`mail.10086.cn` → `user-njs.yun.139.com`），免滑块、零第三方，同时在 compose 中双栈拉黑 `ydyp.apisky.cn` |
+| 上游 Token 刷新写死全局同一设备 ID 与机型，多号易关联 | `patches/01-per-account-refresh-device.patch` 按手机号确定性派生独立 32 位设备 ID 与机型（含单测） |
+| 上游 Release 仅提供 `amd64` 二进制，ARM 机器报 `exec format error` | `scripts/build-arm64.sh` 自动克隆上游、应用 `patches/*.patch`、跑单测并编出原生 `linux/arm64`（也支持 `amd64`） |
 | 一次跑批 15–25 分钟，期间网页什么都不变，不知道是不是卡死 | `manage.sh watch` 实时进度（在跑哪个账号、最近动作、已用时）；跑完自动推送汇总 |
 | 上游只要批内有一个任务失败，整个 operation 就标 `failed`，天天报错 | 推送改为解析 `task_logs` 的真实 成功/待办/失败 分布，并区分「待办」与「失败」 |
 | 咪咕饭点/晚安这类时间窗任务每 20 分钟一轮，混进汇总就是刷屏 | 按任务类型过滤，默认不推送只含窗口任务的批次 |
@@ -27,23 +28,48 @@
 ## 快速开始
 
 ```bash
-git clone <this-repo> caiyun && cd caiyun
+git clone https://github.com/Gushengyans/caiyun-fnos.git caiyun && cd caiyun
 
-# 1. 拉取上游 v1.1.2 发行产物（自动校验 SHA256）
+# 1. 拉取上游前端与数据库迁移产物（自动校验 SHA256）
 ./scripts/fetch-release.sh
 
-# 2. 生成配置（会随机生成全部密钥）
-cp .env.example .env    # 然后按注释把 CHANGE_ME 换成随机值（可用 openssl rand -hex 32）
+# 1b. （ARM64 机器必做，或 x86_64 想启用多账号独立刷新设备补丁时执行）
+# 自动拉取上游最新源码、套用 patches/*.patch、跑单测并编译对应架构的 backend/caiyun-linux
+./scripts/build-arm64.sh master
 
-# 3. 起服务
+# 2. 生成配置（把所有 CHANGE_ME 换成随机值，可用 openssl rand -hex 32）
+cp .env.example .env
+
+# 3. 起服务（含内置 sms-local 安全短信登录容器）
 sudo ./manage.sh up
 sudo ./manage.sh status
 ```
 
-打开 `http://<NAS-IP>:8790`，用 `.env` 里的 `BOOTSTRAP_ADMIN_USERNAME` / `PASSWORD` 登录，
-先去「账号」添加云盘账号，再点一次「立即执行」确认能跑通。
+打开 `http://<NAS-IP>:8790`，用 `.env` 里的 `BOOTSTRAP_ADMIN_USERNAME` / `PASSWORD` 登录：
+- **添加账号**：可直接点「短信登录」（已自动走内置 `sms-local` 直连中国移动官方，无需手抓 CK，不经过第三方中转），也支持「CK 登录」。
+- **通知设置**：登录后直接在侧边栏点「通知设置」（或打开 `http://<NAS-IP>:8790/notify/`）。
 
-通知设置在 `http://<NAS-IP>:8790/notify/`，用同一个管理员账号登录。
+## 自建官方直连短信登录（`sms-local/`）
+
+上游默认将短信验证码登录指向第三方中转域名 `ydyp.apisky.cn`，存在凭据经手第三方和绕开本机出口 IP 的风险。本项目内置 `sms-local/` sidecar（`python:3.12-alpine` + `cryptography`，仅 128 MB 内存限额、不对外暴露端口）：
+
+1. 全程直连中国移动官方接口：`mail.10086.cn`（会话 + RSA 加密发码 + 验码）→ `smsrebuild1.mail.10086.cn`（换 `artifact`）→ `user-njs.yun.139.com/user/thirdlogin`（AES-192-CBC 加密请求与双层解密），直接换回标准 `Basic` 凭据。
+2. `docker-compose.yml` 已默认设置 `CAIYUN_SMS_API_BASE_URL=http://sms-local:8090`，并在 `backend-api` / `backend-worker` 中通过 `extra_hosts` 双栈屏蔽 `ydyp.apisky.cn`。
+
+## ARM64 构建与多账号独立设备补丁
+
+- 补丁位于 `patches/01-per-account-refresh-device.patch`：修改 `backend/internal/core/auth/app_refresh.go`，按账号手机号经 SHA-256 确定性派生独立的 32 位刷新设备 ID 与 Android 机型，并附单元测试 `TestAppRefreshDeviceInfoForPhone`。
+- 日后上游发布新版本或安全修复时，只需执行：
+  ```bash
+  ./scripts/build-arm64.sh master   # 或指定 tag，如 v1.1.3
+  sudo docker compose -p caiyun --env-file .env up -d --build backend-api backend-worker
+  ```
+
+## 兑换开关与日志静音小贴士
+
+- **启用手动「立即兑换」**：上游默认 `exchange_immediate_enabled=false`（仅开 10:00/16:00 定时抢兑），可在面板设置里开启，或执行 SQL 将 `system_configs.exchange_immediate_enabled` 改为 `true`；首次使用请先在面板点一次「刷新商品库」。
+- **消除 worker 每 15 秒 `record not found` 假报错**：上游初始化未写入 `exchange_enabled` / `exchange_monthly_enabled` / `exchange_monthly_time` 三行默认配置，可按需往 `system_configs` 补齐对应记录即可清零。
+- **海外 VPS 部署提醒**：中国移动云盘与兑换接口对海外机房 IP 风控较严，若部署在海外云主机建议配合国内住宅出口透明网关（Fail-Closed 硬熔断）运行。
 
 ## 通知设置面板
 
@@ -76,24 +102,6 @@ nginx 的 trust 脚本只写 `/tmp` 下的文件、不改 `conf.d/default.conf`�
 （`iframe` 装 `/notify/?embed=1`），侧边栏始终可见可点。
 关闭 / `Esc` / 点其它菜单项 都会还原内容区，原页面状态不丢。
 
-实现上特意**不做像素测量**：直接塞进侧边栏的父容器、用 `flex: 1` 占满剩余宽度。
-一开始用 `position: fixed` + 量侧边栏宽度，结果量到过 240 和 519 两个值
-（侧边栏有宽度过渡 / 首帧重排），浮层会留出一条约 280px 的缝。
-
-### 缓存住了旧页面 / 旧脚本的坑
-
-`index.html` 早期没有任何缓存头，浏览器按启发式新鲜度长期复用注入前的旧副本，
-表现为侧边栏少了这一项、按 F5 才好，且下次再进又没了。两层防护：
-
-- `location /` 对 HTML 文档导航 `302` 到带 `__v` 的同路径（静态资源不受影响），
-  换掉旧缓存键；302 用 `absolute_redirect off` 发相对地址（容器内监听 8080）。
-- 注入用的 `<script>` 带版本号 `?v=N`，改了 js 就 bump 一次，绕开旧副本。
-
-同一个坑还会咬到 bind mount：`sed -i` 会换 inode，容器里的 nginx 仍读旧文件，
-改完要么 `--force-recreate` 前端容器，要么用不换 inode 的方式写文件。
-
-若某个浏览器还留着更早的旧副本，**硬刷新一次**（Ctrl+Shift+R）即可，之后不会再出现。
-
 ## 目录
 
 ```
@@ -106,12 +114,14 @@ bin/                运维脚本
   caiyun-origins.sh   重算跨域白名单
   notify-config.py    notify.json 读写与默认值（唯一真相）
   notify_push.py      统一推送出口（WxPusher / Webhook）
+sms-local/          自建中国移动官方直连短信登录 sidecar（零第三方中转）
 notify-admin/       通知设置面板（sidecar）
+patches/            上游源码增强补丁（多账号独立刷新设备 ID 等）
 nginx/              nginx.conf + 受信代理脚本
-backend/            后端镜像 Dockerfile + 25 个迁移脚本
+backend/            后端镜像 Dockerfile + 迁移脚本
 frontend/           前端镜像 Dockerfile（产物由 fetch-release.sh 下载）
 fpk/                飞牛 FPK 打包层（manifest / cmd / config / wizard / ui）
-scripts/            辅助脚本
+scripts/            fetch-release.sh（拉产物）与 build-arm64.sh（源码打补丁编 arm64/amd64）
 manage.sh           运维入口
 ```
 
@@ -123,19 +133,8 @@ manage.sh           运维入口
 处理方式：nginx 只把这一类域名归一化成白名单里的常量 `http://caiyun.internal`，
 其它来源原样透传、继续受 `ALLOWED_ORIGINS` 约束。
 
-```nginx
-map $http_origin $caiyun_origin {
-    default                                               $http_origin;
-    ""                                                    "";
-    "~*^https?://[a-z0-9][a-z0-9-]*\.xiguabb\.fnos\.net$"  "http://caiyun.internal";
-}
-```
-
 - 自己的 DDNS/HTTPS 反代域名：写进 `allowed-origins.extra`，再 `manage.sh refresh-origins`
-- 想让**任意**域名都能用：把上面 `default` 改成 `http://caiyun.internal`（会失去来源白名单的意义，不建议）
-
-安全性没有削弱：跨站写操作仍被 `X-CSRF-Token` 双提交校验拦住；即使跨站请求发出去了，
-浏览器也会因响应头里的 ACAO 与实际来源不一致而读不到结果。
+- 想让**任意**域名都能用：把 `nginx/nginx.conf` 中 `map $http_origin` 的 `default` 改成 `http://caiyun.internal`（不建议）
 
 ## 数据在哪
 
@@ -166,25 +165,12 @@ sudo ./manage.sh refresh-origins   # 重算跨域白名单并生效
 sudo ./manage.sh install-cron      # 安装定时任务（推送 / 自动下架）
 ```
 
-## 飞牛 FPK 打包
-
-`fpk/` 是飞牛应用中心的打包层（manifest、生命周期脚本、安装向导、桌面入口），
-把整个 compose 栈做成可安装的应用。要点：
-
-- `manifest` 的 `checksum` 是 `app.tgz` 的 **md5**
-- 安装时现场生成全部密钥，**包内不含任何账号数据**
-- `cmd/main` 用幂等方式做：生成 `.env` → 导入内置镜像 → `compose up -d` → 等就绪 → 装 cron
-- 镜像 tag 必须与 tar 内 `RepoTags` 完全一致（否则会出现「镜像导入成功却报失败」）
-- 跨域白名单在每次启动时重算，**不能一刀切排除 `br-*`**（飞牛开虚拟机后主网卡可能就叫 `br-eth0`）
-
 ## 注意
 
-- `DATA_ENCRYPTION_KEYS` 一旦丢失，库里已存账号的凭证就再也解不开。
-  备份要连 `.env` 一起打包（`manage.sh backup` 已经这么做）。
+- `DATA_ENCRYPTION_KEYS` 一旦丢失，库里已存账号的凭证就再也解不开。备份要连 `.env` 一起打包（`manage.sh backup` 已经这么做）。
 - 别用 `docker compose down -v`，会连数据卷一起删。
 - 跨域白名单是精确匹配；用域名/反代访问时，把地址写进 `allowed-origins.extra`。
 
 ## 许可
 
-本仓库的部署与运维代码以 MIT 发布。上游服务端版权归 [3238614968/caiyun](https://github.com/3238614968/caiyun) 所有（MIT）。
-本仓库不包含上游二进制，首次部署时从上游 Release 下载。
+本仓库的部署、补丁与运维代码以 MIT 发布。上游服务端版权归 [3238614968/caiyun](https://github.com/3238614968/caiyun) 所有（MIT）；`sms-local` 官方短信登录协议参考 [yun139-sign-keeper](https://github.com/WoShiYiGeManHuaJia/yun139-sign-keeper)（MIT）。
