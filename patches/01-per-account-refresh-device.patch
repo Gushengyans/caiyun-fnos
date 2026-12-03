@@ -1,0 +1,94 @@
+diff --git a/backend/internal/core/auth/app_refresh.go b/backend/internal/core/auth/app_refresh.go
+index e183082..2b5333a 100644
+--- a/backend/internal/core/auth/app_refresh.go
++++ b/backend/internal/core/auth/app_refresh.go
+@@ -5,6 +5,7 @@ import (
+ 	"crypto/aes"
+ 	"crypto/cipher"
+ 	"crypto/rand"
++	"crypto/sha256"
+ 	"encoding/base64"
+ 	"encoding/json"
+ 	"errors"
+@@ -40,6 +41,35 @@ var appRefreshDeviceInfo = fmt.Sprintf(
+ 	appRefreshDeviceID,
+ )
+ 
++type appRefreshDeviceModel struct {
++	Brand   string
++	Model   string
++	Android string
++}
++
++var appRefreshDeviceModels = []appRefreshDeviceModel{
++	{Brand: "Xiaomi", Model: "23127HN0CC", Android: "14"},
++	{Brand: "Xiaomi", Model: "24053PY09C", Android: "14"},
++	{Brand: "Redmi", Model: "23049RAD8C", Android: "13"},
++	{Brand: "OPPO", Model: "PGP110", Android: "14"},
++	{Brand: "realme", Model: "RMX3800", Android: "14"},
++	{Brand: "vivo", Model: "V2324A", Android: "14"},
++	{Brand: "HONOR", Model: "LLY-AN00", Android: "14"},
++	{Brand: "OnePlus", Model: "PJD110", Android: "14"},
++}
++
++// appRefreshDeviceInfoForPhone 按手机号确定性派生独立 32 位设备 ID 与机型，避免多账号刷新共用同一硬编码设备指纹。
++func appRefreshDeviceInfoForPhone(phone string) string {
++	phone = strings.TrimSpace(phone)
++	if phone == "" {
++		return appRefreshDeviceInfo
++	}
++	sum := sha256.Sum256([]byte("caiyun-refresh-device-v1:" + phone))
++	devID := fmt.Sprintf("%X", sum[:16])
++	m := appRefreshDeviceModels[int(sum[16])%len(appRefreshDeviceModels)]
++	return fmt.Sprintf("1|127.0.0.1|1|12.5.4|%s|%s|%s|02-00-00-00-00-00|android %s", m.Brand, m.Model, devID, m.Android)
++}
++
+ // AuthorizationRefreshResult 描述新版 APP authorization 刷新后的完整结果。
+ type AuthorizationRefreshResult struct {
+ 	Auth       string
+@@ -87,8 +117,8 @@ func (a *Auth) RefreshAuthorizationContext(ctx context.Context, currentAuthoriza
+ 		"Content-Type":      "application/json; charset=UTF-8",
+ 		"User-Agent":        authOkHTTPUA,
+ 		"x-nettype":         "1",
+-		"x-deviceinfo":      appRefreshDeviceInfo,
+-		"x-yun-client-info": appRefreshDeviceInfo,
++		"x-deviceinfo":      appRefreshDeviceInfoForPhone(phone),
++		"x-yun-client-info": appRefreshDeviceInfoForPhone(phone),
+ 		"x-svctype":         "1",
+ 		"x-yun-uni":         strings.TrimSpace(userDomainID),
+ 		"hcy-cool-flag":     "1",
+diff --git a/backend/internal/core/auth/app_refresh_device_test.go b/backend/internal/core/auth/app_refresh_device_test.go
+new file mode 100644
+index 0000000..c400fac
+--- /dev/null
++++ b/backend/internal/core/auth/app_refresh_device_test.go
+@@ -0,0 +1,29 @@
++package auth
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestAppRefreshDeviceInfoForPhone(t *testing.T) {
++	a1 := appRefreshDeviceInfoForPhone("13800138000")
++	a2 := appRefreshDeviceInfoForPhone("13800138000")
++	b := appRefreshDeviceInfoForPhone("13900139000")
++
++	if a1 != a2 {
++		t.Fatalf("same phone must produce stable device info: %q vs %q", a1, a2)
++	}
++	if a1 == b {
++		t.Fatalf("different phones must not share device info: %q", a1)
++	}
++	parts := strings.Split(a1, "|")
++	if len(parts) != 9 {
++		t.Fatalf("expected 9 pipe-separated fields, got %d (%q)", len(parts), a1)
++	}
++	if len(parts[6]) != 32 {
++		t.Fatalf("expected 32-char hex device id, got %q", parts[6])
++	}
++	if appRefreshDeviceInfoForPhone("") != appRefreshDeviceInfo {
++		t.Fatalf("empty phone should fallback to default device info")
++	}
++}
