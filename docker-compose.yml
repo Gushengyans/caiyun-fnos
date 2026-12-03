@@ -34,6 +34,8 @@ x-backend-environment: &backend-environment
   CLOCK_SKEW_MAX: ${CLOCK_SKEW_MAX:-30s}
   CAIYUN_EXCHANGE_SLIDE_MIN_CONFIDENCE: ${CAIYUN_EXCHANGE_SLIDE_MIN_CONFIDENCE:-0.75}
   CAIYUN_EXCHANGE_SLIDE_SOLVER: ${CAIYUN_EXCHANGE_SLIDE_SOLVER:-builtin}
+  # 短信登录改走内置 sms-local 直连中国移动官方，杜绝凭据经手第三方中转
+  CAIYUN_SMS_API_BASE_URL: ${CAIYUN_SMS_API_BASE_URL:-http://sms-local:8090}
   CAIYUN_AUTH_REFRESH_LEAD_HOURS: ${CAIYUN_AUTH_REFRESH_LEAD_HOURS:-72}
   CAIYUN_MIGU_ACTIVITY_ID: ${CAIYUN_MIGU_ACTIVITY_ID:-MAC_KF_CBH_JBZX}
   CAIYUN_MIGU_SONG_MINUTES: ${CAIYUN_MIGU_SONG_MINUTES:-30}
@@ -98,6 +100,31 @@ services:
           memory: 512m
           cpus: "0.5"
 
+  sms-local:
+    logging: *default-logging
+    image: caiyun-sms-local:local
+    build:
+      context: ./sms-local
+      dockerfile: Dockerfile
+    container_name: caiyun-sms-local
+    restart: unless-stopped
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8090"
+      TZ: Asia/Shanghai
+    networks: [caiyun-network]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/api/health',timeout=3).status==200 else 1)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.25"
+
   backend-migrate:
     logging: *default-logging
     <<: *backend-image
@@ -118,6 +145,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 60s
     command: ["api"]
+    extra_hosts:
+      - "ydyp.apisky.cn:127.0.0.1"
+      - "ydyp.apisky.cn:::1"
     expose:
       - "8080"
     depends_on:
@@ -125,6 +155,8 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+      sms-local:
+        condition: service_started
     environment:
       <<: *backend-environment
       TASK_QUEUE_BACKEND: ${TASK_QUEUE_BACKEND:-streams}
@@ -164,6 +196,9 @@ services:
     restart: unless-stopped
     stop_grace_period: 75s
     command: ["worker"]
+    extra_hosts:
+      - "ydyp.apisky.cn:127.0.0.1"
+      - "ydyp.apisky.cn:::1"
     expose:
       - "8081"
     depends_on:
