@@ -242,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
                 % (SESSION_COOKIE, self._minted, SESSION_TTL),
             )
         self.end_headers()
+        if self.command == "HEAD":
+            return
         try:
             self.wfile.write(data)
         except BrokenPipeError:
@@ -285,7 +287,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = f.read()
         except Exception:
             return self._send(404, "not found", "text/plain; charset=utf-8")
-        self._send(200, data, ctype)
+        # 这里不做强缓存：页面和注入脚本都还在迭代，走缓存会让用户看到旧版本
+        self._send(200, data, ctype, extra={"Cache-Control": "no-cache"})
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -323,6 +326,10 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
         return self._send(404, {"ok": False, "error": "not found"})
+
+    def do_HEAD(self):
+        # HEAD 走同一套路由，只是不回包体（监控/反代常用）
+        self.do_GET()
 
     def do_POST(self):
         path = urlparse(self.path).path

@@ -53,6 +53,7 @@ body {
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--line);
 }
+.topbar-left { display: flex; align-items: center; gap: 10px; }
 .topbar-title { font-weight: 600; font-size: 16px; }
 .topbar-right { display: flex; align-items: center; gap: 10px; font-size: 12px; }
 

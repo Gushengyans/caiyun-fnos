@@ -195,5 +195,12 @@
     api("POST", "api/logout", {}).then(function () { showLogin(); });
   });
 
+  // 返回主面板（/notify/ 是独立页面，没有侧边栏，必须给一条明确出口）
+  function backToPanel() { window.location.href = "/"; }
+  var backBtn = $("back");
+  if (backBtn) backBtn.addEventListener("click", backToPanel);
+  var backLogin = $("back-login");
+  if (backLogin) backLogin.addEventListener("click", backToPanel);
+
   load();
 })();

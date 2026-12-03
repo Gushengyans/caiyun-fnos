@@ -14,6 +14,7 @@
       <h1>通知设置</h1>
       <p class="muted">用面板的管理员账号登录</p>
     </div>
+    <button id="back-login" class="btn ghost small block" style="margin-bottom:14px">← 返回主面板</button>
     <label class="field"><span>用户名</span><input id="lg-user" value="admin" autocomplete="username"></label>
     <label class="field"><span>密码</span><input id="lg-pass" type="password" autocomplete="current-password"></label>
     <button id="lg-btn" class="btn primary block">登录</button>
@@ -23,7 +24,10 @@
 
 <div id="app" class="hide">
   <header class="topbar">
-    <div class="topbar-title">通知设置</div>
+    <div class="topbar-left">
+      <button id="back" class="btn ghost small" title="返回主面板">← 返回面板</button>
+      <span class="topbar-title">通知设置</span>
+    </div>
     <div class="topbar-right">
       <span id="who" class="muted"></span>
       <button id="logout" class="btn ghost small">退出</button>
